@@ -1,16 +1,13 @@
-"""
-drive_heic_to_jpg.py
-====================
+"""Google Drive batch image converter.
 
-This module provides a command‑line tool for converting HEIC/HEIF photos in a
-Google Drive folder to JPEG. It traverses a given Drive folder recursively,
-identifies any files with HEIC/HEIF extensions or MIME types, downloads them,
-converts them to JPEG using the Pillow and pillow‑heif libraries, and uploads
-the converted images back to Drive. You can optionally skip files if a JPEG
-already exists, delete the original HEIC files after successful conversion,
-run in dry‑run mode to preview what will happen, adjust JPEG quality, and
-write converted files into a dedicated subfolder rather than next to the
-originals.
+The script recursively scans a Drive folder, downloads images in supported
+formats, converts them with Pillow/pillow-heif, and uploads the converted copy
+back to Drive.  Originally it only handled HEIC→JPEG conversions; it now
+supports converting between common formats such as HEIC/HEIF, JPEG, PNG, and
+WebP.  Users can choose which source formats to process and which target
+format to produce, optionally skip already converted items, delete originals,
+run in dry-run mode, control quality for lossy outputs, and store converted
+files inside a dedicated subfolder.
 
 Example usage::
 
@@ -27,7 +24,7 @@ import os
 import re
 import sys
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set
 
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -60,18 +57,67 @@ TOKEN_FILE = "token.json"
 # commit this file to version control.
 CREDENTIALS_FILE = "credentials.json"
 
-# Recognized file extensions and MIME types for HEIC/HEIF images. These
-# constants are used to identify candidate files. Some cloud uploads may set
-# the MIME type to ``application/octet-stream`` – we therefore also check the
-# file extension to confirm.
-HEIC_EXTS = (".heic", ".heif")
-HEIC_MIMES = {
-    "image/heic",
-    "image/heif",
-    "image/heic-sequence",
-    "image/heif-sequence",
-    "application/octet-stream",
+# Recognized image formats.  Each entry describes the canonical extension,
+# MIME types exposed by Google Drive, the Pillow format string, and whether the
+# encoder respects the ``quality`` parameter.  ``heic`` is treated as an input
+# format (requires pillow-heif) but is not used as an output format by default.
+IMAGE_FORMATS: Dict[str, Dict[str, object]] = {
+    "jpg": {
+        "extensions": [".jpg", ".jpeg"],
+        "mimes": {"image/jpeg"},
+        "pil_format": "JPEG",
+        "mime_out": "image/jpeg",
+        "supports_quality": True,
+        "supports_exif": True,
+    },
+    "png": {
+        "extensions": [".png"],
+        "mimes": {"image/png"},
+        "pil_format": "PNG",
+        "mime_out": "image/png",
+        "supports_quality": False,
+        "supports_exif": False,
+    },
+    "webp": {
+        "extensions": [".webp"],
+        "mimes": {"image/webp"},
+        "pil_format": "WEBP",
+        "mime_out": "image/webp",
+        "supports_quality": True,
+        "supports_exif": False,
+    },
+    "heic": {
+        "extensions": [".heic", ".heif"],
+        "mimes": {
+            "image/heic",
+            "image/heif",
+            "image/heic-sequence",
+            "image/heif-sequence",
+            "application/octet-stream",
+        },
+        "pil_format": "HEIF",
+        "mime_out": "image/heic",
+        "supports_quality": True,
+        "supports_exif": True,
+    },
 }
+
+# Map user-provided aliases/extensions to canonical format keys.
+FORMAT_ALIASES = {
+    "jpeg": "jpg",
+    "jpg": "jpg",
+    "png": "png",
+    "webp": "webp",
+    "webpng": "webp",
+    "heic": "heic",
+    "heif": "heic",
+}
+
+DEFAULT_TARGET_FORMAT = "jpg"
+DEFAULT_SOURCE_FORMATS: Set[str] = {"heic"}
+
+# Formats that can be emitted as conversion targets.
+OUTPUT_FORMATS: Set[str] = {"jpg", "png", "webp"}
 
 # Google Drive MIME types for folders and shortcuts
 FOLDER_MIME = "application/vnd.google-apps.folder"
@@ -208,21 +254,54 @@ def resolve_shortcut(service, item: Dict) -> Optional[Dict]:
     return resp
 
 
-def is_heic_like(item: Dict) -> bool:
-    """Return True if the Drive item appears to be a HEIC/HEIF image.
+def normalize_format(value: Optional[str]) -> Optional[str]:
+    """Return the canonical format key for ``value`` if supported."""
 
-    Checks both MIME type and file extension.
-    """
-    name = item.get("name", "").lower()
-    ext = item.get("fileExtension", "")
+    if not value:
+        return None
+    key = value.lower().lstrip(".")
+    return FORMAT_ALIASES.get(key)
+
+
+def argparse_format(value: str) -> str:
+    """Argparse helper that validates and normalizes an image format string."""
+
+    fmt = normalize_format(value)
+    if not fmt:
+        raise argparse.ArgumentTypeError(
+            f"Unsupported image format '{value}'. Supported formats: {', '.join(sorted(FORMAT_ALIASES))}."
+        )
+    return fmt
+
+
+def infer_drive_item_format(item: Dict) -> Optional[str]:
+    """Best-effort detection of a Drive item's image format."""
+
+    ext = item.get("fileExtension")
+    fmt = normalize_format(ext)
+    if fmt:
+        return fmt
+
+    name = item.get("name", "")
+    if name:
+        _, extension = os.path.splitext(name)
+        fmt = normalize_format(extension)
+        if fmt:
+            return fmt
+
     mime = item.get("mimeType", "")
-    if mime in HEIC_MIMES and (
-        name.endswith(HEIC_EXTS) or ext.lower() in ("heic", "heif")
-    ):
-        return True
-    if name.endswith(HEIC_EXTS):
-        return True
-    return False
+    for fmt_key, info in IMAGE_FORMATS.items():
+        if mime in info.get("mimes", set()):
+            return fmt_key
+    return None
+
+
+def is_supported_source_format(fmt: Optional[str], allowed_formats: Set[str]) -> bool:
+    """Return True when ``fmt`` is among the selected source formats."""
+
+    if not fmt:
+        return False
+    return fmt in allowed_formats
 
 
 def download_bytes(service, file_id: str) -> bytes:
@@ -236,13 +315,17 @@ def download_bytes(service, file_id: str) -> bytes:
     return buf.getvalue()
 
 
-def upload_jpg(service, parent_id: str, jpg_path: str, jpg_name: str) -> Dict:
-    """Upload a JPEG file to Drive under ``parent_id``.
+def upload_image(
+    service,
+    parent_id: str,
+    file_path: str,
+    file_name: str,
+    mime_type: str,
+) -> Dict:
+    """Upload ``file_path`` to Drive and return the created file metadata."""
 
-    Returns the metadata of the newly created file.
-    """
-    media = MediaFileUpload(jpg_path, mimetype="image/jpeg", resumable=True)
-    body = {"name": jpg_name, "parents": [parent_id], "mimeType": "image/jpeg"}
+    media = MediaFileUpload(file_path, mimetype=mime_type, resumable=True)
+    body = {"name": file_name, "parents": [parent_id], "mimeType": mime_type}
     file = with_retries(
         service.files().create,
         body=body,
@@ -253,20 +336,69 @@ def upload_jpg(service, parent_id: str, jpg_path: str, jpg_name: str) -> Dict:
     return file
 
 
-def convert_heic_bytes_to_jpg_bytes(heic_data: bytes, quality: int = 92) -> bytes:
-    """Convert HEIC/HEIF data to JPEG bytes using Pillow and pillow‑heif.
+def convert_image_bytes(
+    data: bytes,
+    target_format: str,
+    quality: int = 92,
+) -> bytes:
+    """Convert image ``data`` to ``target_format`` and return the bytes."""
 
-    The EXIF metadata is preserved if present. ``quality`` controls the JPEG
-    compression quality (1–95). The default of 92 provides a good balance of
-    file size and image fidelity.
-    """
-    # pillow‑heif registers a HEIF opener for PIL
     pillow_heif.register_heif_opener()
-    img = Image.open(io.BytesIO(heic_data))
-    exif = img.info.get("exif", b"")
-    out = io.BytesIO()
-    img.convert("RGB").save(out, format="JPEG", quality=quality, exif=exif, optimize=True)
-    return out.getvalue()
+
+    with Image.open(io.BytesIO(data)) as img:
+        info = IMAGE_FORMATS[target_format]
+        pil_format = info["pil_format"]
+        exif = img.info.get("exif")
+
+        img = prepare_image_for_format(img, target_format)
+
+        save_kwargs: Dict[str, object] = {}
+        if info.get("supports_quality"):
+            save_kwargs["quality"] = quality
+            if target_format == "jpg":
+                save_kwargs["optimize"] = True
+        if info.get("supports_exif") and exif:
+            save_kwargs["exif"] = exif
+        if target_format == "png":
+            save_kwargs.setdefault("compress_level", 9)
+
+        out = io.BytesIO()
+        img.save(out, format=pil_format, **save_kwargs)
+        return out.getvalue()
+
+
+def prepare_image_for_format(img: Image.Image, target_format: str) -> Image.Image:
+    """Return ``img`` converted to an appropriate mode for ``target_format``."""
+
+    if target_format == "jpg":
+        if img.mode in ("RGBA", "LA"):
+            background = Image.new("RGB", img.size, (255, 255, 255))
+            rgba = img.convert("RGBA")
+            alpha = rgba.split()[-1]
+            background.paste(rgba, mask=alpha)
+            return background
+        if img.mode in ("P", "CMYK", "I", "F"):
+            return img.convert("RGB")
+        if img.mode == "L":
+            return img.convert("RGB")
+        if img.mode != "RGB":
+            return img.convert("RGB")
+    elif target_format == "png":
+        if img.mode == "P" and "transparency" in img.info:
+            return img.convert("RGBA")
+        if img.mode not in ("RGB", "RGBA", "L", "LA"):
+            return img.convert("RGBA")
+    elif target_format == "webp":
+        if img.mode not in ("RGB", "RGBA", "L", "LA"):
+            return img.convert("RGBA")
+    return img
+
+
+def canonical_extension(fmt: str) -> str:
+    """Return the primary file extension for ``fmt`` (including leading dot)."""
+
+    ext = IMAGE_FORMATS[fmt]["extensions"][0]
+    return ext if ext.startswith(".") else f".{ext}"
 
 
 def file_exists_with_name(service, parent_id: str, name: str) -> bool:
@@ -332,20 +464,25 @@ def process_folder(
     delete_original: bool,
     skip_existing: bool,
     quality: int,
+    source_formats: Set[str],
+    target_format: str,
     output_subfolder: Optional[str] = None,
 ) -> None:
-    """Recursively process a Drive folder and convert HEIC/HEIF images to JPEG.
+    """Recursively process a Drive folder and convert matching images.
 
     ``dry_run``: If True, the script only reports actions without uploading or
     deleting files.
-    ``delete_original``: If True, delete the HEIC file after successful JPEG
-    upload.
-    ``skip_existing``: If True, skip conversion when a JPEG with the target
+    ``delete_original``: If True, delete the source file after successful
+    upload of the converted copy.
+    ``skip_existing``: If True, skip conversion when a file with the target
     name already exists.
-    ``quality``: JPEG quality (1–95).
-    ``output_subfolder``: If provided, JPEGs are uploaded into this subfolder
-    under each folder processed. If the subfolder does not exist, it will be
-    created. When omitted, JPEGs are written alongside the originals.
+    ``quality``: Compression quality for lossy outputs (1–95).
+    ``source_formats``: Canonical formats that should be converted.
+    ``target_format``: Canonical format to produce.
+    ``output_subfolder``: If provided, converted images are uploaded into this
+    subfolder under each folder processed. If the subfolder does not exist, it
+    will be created. When omitted, converted images are written alongside the
+    originals.
     """
     # Use a stack for depth‑first traversal of subfolders
     stack: List[str] = [folder_id]
@@ -386,8 +523,15 @@ def process_folder(
                 if not candidate or candidate.get("mimeType") == FOLDER_MIME:
                     continue
 
-                # Skip non‑HEIC files
-                if not is_heic_like(candidate):
+                source_fmt = infer_drive_item_format(candidate)
+                if not is_supported_source_format(source_fmt, source_formats):
+                    continue
+
+                if source_fmt == target_format:
+                    total_skipped += 1
+                    tqdm.write(
+                        f"Skip (already {target_format.upper()}): {candidate.get('name', '')}"
+                    )
                     continue
 
                 file_id = candidate["id"]
@@ -405,13 +549,15 @@ def process_folder(
                         )
                     target_parent_id = subfolder_cache[parent_id]
 
-                jpg_name = re.sub(r"\.(heic|heif)$", ".jpg", file_name, flags=re.IGNORECASE)
-                if skip_existing and file_exists_with_name(service, target_parent_id, jpg_name):
+                target_name = os.path.splitext(file_name)[0] + canonical_extension(target_format)
+                if skip_existing and file_exists_with_name(service, target_parent_id, target_name):
                     total_skipped += 1
-                    tqdm.write(f"Skip (exists): {jpg_name}")
+                    tqdm.write(f"Skip (exists): {target_name}")
                     continue
 
-                tqdm.write(f"Convert: {file_name}  →  {jpg_name}")
+                tqdm.write(
+                    f"Convert ({source_fmt.upper()}→{target_format.upper()}): {file_name}  →  {target_name}"
+                )
 
                 if dry_run:
                     total_converted += 1
@@ -419,14 +565,21 @@ def process_folder(
 
                 # Download → Convert → Upload
                 data = download_bytes(service, file_id)
-                jpg_bytes = convert_heic_bytes_to_jpg_bytes(data, quality=quality)
+                converted_bytes = convert_image_bytes(data, target_format=target_format, quality=quality)
 
                 # Write to temporary file on disk for uploading via MediaFileUpload
-                tmp_path = f"__tmp_{file_id}.jpg"
+                target_ext = canonical_extension(target_format)
+                tmp_path = f"__tmp_{file_id}{target_ext}"
                 with open(tmp_path, "wb") as f:
-                    f.write(jpg_bytes)
+                    f.write(converted_bytes)
                 try:
-                    upload_jpg(service, target_parent_id, tmp_path, jpg_name)
+                    upload_image(
+                        service,
+                        target_parent_id,
+                        tmp_path,
+                        target_name,
+                        mime_type=IMAGE_FORMATS[target_format]["mime_out"],
+                    )
                 finally:
                     try:
                         os.remove(tmp_path)
@@ -452,7 +605,7 @@ def process_folder(
 def main(argv: Optional[List[str]] = None) -> None:
     """Entry point for command‑line execution."""
     parser = argparse.ArgumentParser(
-        description="Recursively convert HEIC/HEIF photos in a Google Drive folder to JPEG.",
+        description="Recursively convert images in a Google Drive folder to another format.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
@@ -463,12 +616,12 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument(
         "--delete-original",
         action="store_true",
-        help="Delete original HEIC/HEIF files after successful JPEG upload.",
+        help="Delete original files after successfully uploading the converted copy.",
     )
     parser.add_argument(
         "--skip-existing",
         action="store_true",
-        help="Skip conversion if a JPEG with the same name already exists in the target folder.",
+        help="Skip conversion if a file with the target name already exists in the destination folder.",
     )
     parser.add_argument(
         "--dry-run",
@@ -480,7 +633,27 @@ def main(argv: Optional[List[str]] = None) -> None:
         type=int,
         default=92,
         metavar="Q",
-        help="JPEG quality (1–95). Higher values give better quality and larger files.",
+        help="Quality for lossy outputs (1–95). Higher values give better quality and larger files.",
+    )
+    parser.add_argument(
+        "--target-format",
+        type=argparse_format,
+        default=DEFAULT_TARGET_FORMAT,
+        metavar="FMT",
+        help=(
+            "Image format to produce (e.g. jpg, png, webp). "
+            "Defaults to jpg."
+        ),
+    )
+    parser.add_argument(
+        "--from-formats",
+        type=argparse_format,
+        nargs="+",
+        metavar="FMT",
+        help=(
+            "List of source formats to convert (e.g. heic png webp). "
+            "Defaults to HEIC/HEIF only."
+        ),
     )
     parser.add_argument(
         "--output-subfolder",
@@ -488,14 +661,29 @@ def main(argv: Optional[List[str]] = None) -> None:
         default=None,
         metavar="NAME",
         help=(
-            "Name of a subfolder in which to write converted JPEGs. "
-            "If omitted, JPEGs are stored alongside the originals. "
+            "Name of a subfolder in which to write converted images. "
+            "If omitted, converted files are stored alongside the originals. "
             "The subfolder is created under each folder if needed."
         ),
     )
 
     args = parser.parse_args(argv)
     folder_id = parse_folder_id(args.folder)
+    target_format = args.target_format
+    if target_format not in OUTPUT_FORMATS:
+        parser.error(
+            f"Unsupported target format '{args.target_format}'. Choose from: {', '.join(sorted(OUTPUT_FORMATS))}."
+        )
+
+    if args.from_formats:
+        source_formats = set(args.from_formats)
+    else:
+        source_formats = set(DEFAULT_SOURCE_FORMATS)
+
+    for fmt in list(source_formats) + [target_format]:
+        if fmt not in IMAGE_FORMATS:
+            parser.error(f"Format '{fmt}' is not supported by this tool.")
+
     service = auth_drive()
     process_folder(
         service=service,
@@ -504,6 +692,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         delete_original=args.delete_original,
         skip_existing=args.skip_existing,
         quality=args.quality,
+        source_formats=source_formats,
+        target_format=target_format,
         output_subfolder=args.output_subfolder,
     )
 

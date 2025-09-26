@@ -2,12 +2,13 @@ HEIC → JPG Converter for Google Drive
 =====================================
 
 This project provides a command‑line tool to recursively scan a Google Drive
-folder, identify photos in the HEIC/HEIF format and convert them to JPEG.
-Converted images are uploaded back into Drive either alongside the originals or
-into a dedicated subfolder. The script preserves EXIF metadata, supports
-shared drives and shortcuts, can skip files that already have a JPEG
-counterpart, and optionally deletes the original HEIC files once conversion is
-complete.
+folder, identify photos in configurable formats (HEIC/HEIF, JPEG, PNG, WebP,
+and more) and convert them to a different format of your choice. Converted
+images are uploaded back into Drive either alongside the originals or into a
+dedicated subfolder. The script preserves EXIF metadata when supported,
+handles shared drives and shortcuts, can skip files that already have a
+converted counterpart, and optionally deletes the original files once
+conversion is complete.
 
 This repository contains everything you need to run the tool locally or
 inside a Docker container, along with example wrapper scripts for Windows and
@@ -19,15 +20,17 @@ Features
 
 * **Recursive traversal:** Processes a Drive folder and all of its
   subfolders, following shortcuts to their targets.
-* **Smart detection:** Identifies HEIC/HEIF images by both MIME type and
-  filename extension.
-* **JPEG conversion:** Uses Pillow and pillow‑heif to convert images while
-  preserving EXIF metadata. Configurable quality (default 92).
-* **Upload & idempotency:** Uploads JPEGs back into Drive. Optionally skip
-  conversion when a JPEG with the target name already exists.
-* **Clean‑up:** Optionally delete original HEIC files after successful
-  conversion.
-* **Subfolder output:** Write converted JPEGs into a dedicated subfolder
+* **Smart detection:** Identifies supported image formats (HEIC/HEIF, JPEG,
+  PNG, WebP) by both MIME type and filename extension.
+* **Flexible conversion:** Uses Pillow and pillow‑heif to convert between
+  formats while preserving EXIF metadata when possible. Configurable quality
+  (default 92) for lossy outputs like JPEG and WebP.
+* **Format control:** Choose the input formats to scan with `--from-formats`
+  and the output format to produce with `--target-format`.
+* **Upload & idempotency:** Uploads converted files back into Drive. Optionally
+  skip conversion when a file with the target name already exists.
+* **Clean‑up:** Optionally delete original files after successful conversion.
+* **Subfolder output:** Write converted images into a dedicated subfolder
   within each processed folder instead of next to the originals.
 * **Dry‑run mode:** Preview what the script would do without uploading or
   deleting any files.
@@ -165,17 +168,20 @@ script like so:
 # Preview actions without uploading or deleting anything
 python src/drive_heic_to_jpg.py --folder "<FOLDER_ID_OR_URL>" --dry-run
 
-# Convert and upload JPEGs, keep the original HEIC files
+# Convert HEIC images to JPEG (default behaviour)
 python src/drive_heic_to_jpg.py --folder "<FOLDER_ID_OR_URL>" --skip-existing
+
+# Convert HEIC and PNG images to WebP while keeping originals
+python src/drive_heic_to_jpg.py --folder "<FOLDER_ID_OR_URL>" --from-formats heic png --target-format webp
 
 # Convert, upload and delete originals
 python src/drive_heic_to_jpg.py --folder "<FOLDER_ID_OR_URL>" --skip-existing --delete-original
 
-# Write JPEGs into a "Converted" subfolder under each processed folder
-python src/drive_heic_to_jpg.py --folder "<FOLDER_ID_OR_URL>" --skip-existing --output-subfolder Converted
+# Convert JPEGs to PNG and store them in a "Converted" subfolder
+python src/drive_heic_to_jpg.py --folder "<FOLDER_ID_OR_URL>" --from-formats jpg --target-format png --output-subfolder Converted
 
-# Adjust JPEG quality (1–95)
-python src/drive_heic_to_jpg.py --folder "<FOLDER_ID_OR_URL>" --quality 85
+# Adjust lossy quality (1–95)
+python src/drive_heic_to_jpg.py --folder "<FOLDER_ID_OR_URL>" --target-format webp --quality 85
 ```
 
 On the first run with OAuth credentials, your browser will open to request
