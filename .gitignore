@@ -1,0 +1,18 @@
+# Ignore Python virtual environments
+venv/
+
+# Ignore OAuth and service account tokens/credentials
+token.json
+credentials.json
+sa_key.json
+
+# Ignore Python cache files
+__pycache__/
+*.pyc
+
+# Ignore environment files
+.env
+
+# Ignore temporary files
+*.log
+__tmp_*.jpg
